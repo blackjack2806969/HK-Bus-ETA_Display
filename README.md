@@ -4,6 +4,14 @@
 
 目前版本：**v1.6**（見 [更新紀錄](CHANGELOG.md)）
 
+## 畫面預覽
+
+| Active Dashboard | Standby Weather Screen |
+| --- | --- |
+| ![Active Dashboard](docs/images/active-dashboard.png) | ![Standby Weather Screen](docs/images/standby-weather.png) |
+
+以上為韌體以範例資料繪製的 400×300 原生畫面，並非 RLCD 實機照片。
+
 ## 硬件
 
 - ESP32-S3-WROOM-1-N16R8（16MB Flash / 8MB PSRAM）
