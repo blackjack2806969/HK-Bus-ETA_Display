@@ -5,7 +5,9 @@
 #include <WiFiClientSecure.h>
 #include <Wire.h>
 #include <driver/gpio.h>
+#include <esp_err.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <sys/time.h>
 
 #include "ST7305_U8g2.h"
@@ -23,6 +25,27 @@
 
 #ifndef ACTIVE_WINDOW_COUNT
 #define ACTIVE_WINDOW_COUNT 2
+#endif
+#ifndef ENABLE_STANDBY_CPU_SCALING
+#define ENABLE_STANDBY_CPU_SCALING 0
+#endif
+#ifndef ENABLE_SCHEDULED_LIGHT_SLEEP
+#define ENABLE_SCHEDULED_LIGHT_SLEEP 0
+#endif
+#ifndef ENABLE_LIGHT_SLEEP_QUICK_TEST
+#define ENABLE_LIGHT_SLEEP_QUICK_TEST 0
+#endif
+#ifndef LIGHT_SLEEP_QUICK_TEST_SECONDS
+#define LIGHT_SLEEP_QUICK_TEST_SECONDS 30
+#endif
+#ifndef LIGHT_SLEEP_TEST_UNPLUG_DELAY_SECONDS
+#define LIGHT_SLEEP_TEST_UNPLUG_DELAY_SECONDS 20
+#endif
+#ifndef ACTIVE_CPU_MHZ
+#define ACTIVE_CPU_MHZ 240
+#endif
+#ifndef STANDBY_CPU_MHZ
+#define STANDBY_CPU_MHZ 80
 #endif
 #ifndef ACTIVE_WINDOW_1_START_HOUR
 #define ACTIVE_WINDOW_1_START_HOUR 2
@@ -99,7 +122,8 @@ constexpr int SCREEN_H = 300;
 constexpr uint8_t SHTC3_ADDR = 0x70;
 constexpr uint8_t RTC_ADDR = 0x51;
 constexpr uint32_t DATA_REFRESH_MS = 60000;
-constexpr uint32_t WEATHER_REFRESH_MS = 30UL * 60UL * 1000UL;
+constexpr uint32_t WARNING_REFRESH_MS = 30UL * 60UL * 1000UL;
+constexpr uint8_t WEATHER_ATTEMPTS = 2;
 constexpr gpio_num_t DISPLAY_SCK_PIN = GPIO_NUM_11;
 constexpr gpio_num_t DISPLAY_MOSI_PIN = GPIO_NUM_12;
 constexpr gpio_num_t DISPLAY_DC_PIN = GPIO_NUM_5;
@@ -135,7 +159,15 @@ struct ScheduleSlot {
   const char *stopId[3];
 };
 enum WarningState { NORMAL, RAIN_AMBER, RAIN_RED, RAIN_BLACK, TC1, TC3, TC8, TC9, TC10 };
-enum WeatherVisual { WEATHER_CLEAR, WEATHER_PARTLY, WEATHER_CLOUDY, WEATHER_RAIN, WEATHER_THUNDER };
+enum WeatherVisual : uint8_t {
+  WEATHER_CLEAR, WEATHER_PARTLY, WEATHER_CLOUDY, WEATHER_RAIN, WEATHER_THUNDER, WEATHER_UNKNOWN
+};
+struct DailyForecast {
+  uint32_t date = 0;
+  int8_t minimum = 0;
+  int8_t maximum = 0;
+  WeatherVisual visual = WEATHER_UNKNOWN;
+};
 RouteData routes[3] = {
   {SLOT_1_ROUTE_1, SLOT_1_STOP_ID_1},
   {SLOT_1_ROUTE_2, SLOT_1_STOP_ID_2},
@@ -160,10 +192,18 @@ float localTemp = NAN, localHumidity = NAN;
 const char *weatherSource = "NO DATA";
 WeatherVisual weatherVisual = WEATHER_PARTLY;
 WarningState warningState = NORMAL;
+bool warningStale = false;
 uint32_t lastDataRefresh = 0;
-uint32_t lastWeatherRefresh = 0;
+uint32_t lastWarningRefresh = 0;
+uint8_t currentWeatherAttempts = WEATHER_ATTEMPTS;
+DailyForecast dailyForecast[2];  // Today and tomorrow, keyed by Hong Kong date.
+uint32_t forecastRequestDate = 0;
+uint8_t forecastAttempts = 0;
 int lastDrawnMinute = -1;
 bool standbyMode = false;
+bool lightSleepQuickTestComplete = false;
+
+void refreshData(bool deferForecast = false);
 
 uint8_t bcdToDec(uint8_t v) { return (v >> 4) * 10 + (v & 15); }
 uint8_t decToBcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
@@ -231,6 +271,13 @@ void writeRtc(const tm &v) {
   Wire.write(decToBcd((v.tm_year + 1900) % 100)); Wire.endTransmission();
 }
 
+bool recoverStandbyClock(tm &now) {
+  if (!readRtc(now)) return false;
+  const timeval tv = {hongKongTimeToUtc(now), 0};
+  settimeofday(&tv, nullptr);
+  return getLocalTime(&now, 100);
+}
+
 bool isActiveWindow(const tm &now) {
   const int minuteOfDay = now.tm_hour * 60 + now.tm_min;
   const int windowCount = constrain((int)ACTIVE_WINDOW_COUNT, 1, 6);
@@ -273,9 +320,30 @@ uint32_t secondsUntilWake(const tm &now, uint16_t wakeMinute) {
   return seconds > 0 ? (uint32_t)seconds : 1U;
 }
 
-bool getJson(const String &url, JsonDocument &json) {
-  WiFiClientSecure client; client.setInsecure();
-  HTTPClient http; http.setConnectTimeout(10000); http.setTimeout(15000);
+class StartupForecastClient : public WiFiClientSecure {
+ public:
+  bool expired() const { return millis() - started >= 13000; }
+  int available() override {
+    return expired() ? 0 : WiFiClientSecure::available();
+  }
+  int read(uint8_t *buf, size_t size) override {
+    return expired() ? -1 : WiFiClientSecure::read(buf, size);
+  }
+  uint8_t connected() override {
+    return !expired() && WiFiClientSecure::connected();
+  }
+  size_t write(const uint8_t *buf, size_t size) override {
+    return expired() ? 0 : WiFiClientSecure::write(buf, size);
+  }
+
+ private:
+  const uint32_t started = millis();
+};
+
+bool getJsonWithClient(const String &url, JsonDocument &json, WiFiClientSecure &client,
+                       uint16_t connectMs, uint16_t readMs) {
+  client.setInsecure();
+  HTTPClient http; http.setConnectTimeout(connectMs); http.setTimeout(readMs);
   http.useHTTP10(true);
   Serial.printf("HTTP GET: %s\n", url.c_str());
   if (!http.begin(client, url)) {
@@ -301,6 +369,11 @@ bool getJson(const String &url, JsonDocument &json) {
   DeserializationError error = deserializeJson(json, payload);
   if (error) Serial.printf("JSON error: %s\n", error.c_str());
   return !error;
+}
+
+bool getJson(const String &url, JsonDocument &json) {
+  WiFiClientSecure client;
+  return getJsonWithClient(url, json, client, 10000, 15000);
 }
 
 // Convert a Hong Kong local calendar time to Unix UTC without relying on
@@ -345,41 +418,44 @@ void fetchRoute(RouteData &route) {
   }
 }
 
+WeatherVisual hkoWeatherVisual(int icon) {
+  if (icon == 50 || (icon >= 70 && icon <= 75) || icon == 77) return WEATHER_CLEAR;
+  if (icon == 51 || icon == 52) return WEATHER_PARTLY;
+  if (icon == 53 || icon == 54 || (icon >= 62 && icon <= 64)) return WEATHER_RAIN;
+  if (icon == 65) return WEATHER_THUNDER;
+  if (icon == 60 || icon == 61 || icon == 76 || (icon >= 83 && icon <= 85)) return WEATHER_CLOUDY;
+  return WEATHER_UNKNOWN;
+}
+
 bool fetchOutdoorWeather() {
   if (WiFi.status() != WL_CONNECTED) return false;
   JsonDocument json;
   if (!getJson("https://data.weather.gov.hk/weatherAPI/opendata/weather.php"
                "?dataType=rhrread&lang=tc", json)) return false;
 
-  bool updated = false;
+  float temperature = NAN;
   for (JsonObjectConst item : json["temperature"]["data"].as<JsonArrayConst>()) {
     const char *place = item["place"] | "";
     if (strcmp(place, HKO_TEMPERATURE_STATION) == 0) {
-      localTemp = item["value"].as<float>();
-      updated = true;
+      if (item["value"].is<float>()) temperature = item["value"].as<float>();
       break;
     }
   }
-  JsonArrayConst humidity = json["humidity"]["data"].as<JsonArrayConst>();
-  if (!humidity.isNull() && humidity.size() > 0) {
-    localHumidity = humidity[0]["value"].as<float>();
-    updated = true;
+  const JsonVariantConst humidity = json["humidity"]["data"][0]["value"];
+  const float rh = humidity.is<float>() ? humidity.as<float>() : NAN;
+  if (!isfinite(temperature) || !isfinite(rh) || rh < 0 || rh > 100) {
+    Serial.println("HKO temperature or humidity unavailable");
+    return false;
   }
+  localTemp = temperature;
+  localHumidity = rh;
   if (json["icon"].is<JsonArrayConst>() && json["icon"].size() > 0) {
-    int icon = json["icon"][0].as<int>();
-    if (icon == 50 || (icon >= 70 && icon <= 75) || icon == 77) weatherVisual = WEATHER_CLEAR;
-    else if (icon == 51 || icon == 52) weatherVisual = WEATHER_PARTLY;
-    else if (icon == 53 || icon == 54 || (icon >= 62 && icon <= 64)) weatherVisual = WEATHER_RAIN;
-    else if (icon == 65) weatherVisual = WEATHER_THUNDER;
-    else if (icon == 60 || icon == 61 || icon == 76 || (icon >= 83 && icon <= 85)) weatherVisual = WEATHER_CLOUDY;
+    const WeatherVisual visual = hkoWeatherVisual(json["icon"][0].as<int>());
+    if (visual != WEATHER_UNKNOWN) weatherVisual = visual;
   }
-  if (updated) {
-    weatherSource = "HKO";
-    Serial.printf("HKO outdoor: %.1f C, %.1f %%\n", localTemp, localHumidity);
-  } else {
-    Serial.printf("HKO station not found: %s\n", HKO_TEMPERATURE_STATION);
-  }
-  return updated;
+  weatherSource = "HKO";
+  Serial.printf("HKO outdoor: %.1f C, %.1f %%\n", localTemp, localHumidity);
+  return true;
 }
 
 bool fetchOpenMeteoWeather() {
@@ -407,22 +483,114 @@ bool fetchOpenMeteoWeather() {
   return true;
 }
 
-void fetchWarnings() {
-  warningState = NORMAL;
+uint32_t forecastDateKey(const tm &date) {
+  return (date.tm_year + 1900) * 10000U + (date.tm_mon + 1) * 100U + date.tm_mday;
+}
+
+const DailyForecast *forecastForDate(uint32_t date) {
+  for (const DailyForecast &forecast : dailyForecast) {
+    if (forecast.date == date) return &forecast;
+  }
+  return nullptr;
+}
+
+bool cacheDailyForecast(JsonArrayConst rows, const tm &today) {
+  tm tomorrow = today;
+  ++tomorrow.tm_mday;
+  if (mktime(&tomorrow) == (time_t)-1) return false;
+
+  const uint32_t dates[] = {forecastDateKey(today), forecastDateKey(tomorrow)};
+  char dateText[2][9];
+  if (!strftime(dateText[0], sizeof(dateText[0]), "%Y%m%d", &today) ||
+      !strftime(dateText[1], sizeof(dateText[1]), "%Y%m%d", &tomorrow)) return false;
+
+  DailyForecast next[2];
+  for (int i = 0; i < 2; ++i) {
+    if (const DailyForecast *cached = forecastForDate(dates[i])) next[i] = *cached;
+  }
+
+  bool received = false;
+  for (JsonObjectConst row : rows) {
+    const char *date = row["forecastDate"] | "";
+    const int i = strcmp(date, dateText[0]) == 0 ? 0 :
+                  strcmp(date, dateText[1]) == 0 ? 1 : -1;
+    if (i < 0) continue;
+    const JsonVariantConst low = row["forecastMintemp"]["value"];
+    const JsonVariantConst high = row["forecastMaxtemp"]["value"];
+    const JsonVariantConst icon = row["ForecastIcon"];
+    if (!low.is<float>() || !high.is<float>() || !icon.is<int>()) continue;
+
+    const float minimum = low.as<float>(), maximum = high.as<float>();
+    const WeatherVisual visual = hkoWeatherVisual(icon.as<int>());
+    if (!isfinite(minimum) || !isfinite(maximum) ||
+        minimum < -99 || maximum > 99 || minimum > maximum ||
+        visual == WEATHER_UNKNOWN) continue;
+
+    next[i] = {dates[i], (int8_t)lroundf(minimum), (int8_t)lroundf(maximum), visual};
+    received = true;
+  }
+  if (!received) return false;
+  dailyForecast[0] = next[0];
+  dailyForecast[1] = next[1];
+  return dailyForecast[0].date == dates[0];
+}
+
+bool fetchDailyForecast(const tm &today, bool startup) {
+  const char *url = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=tc";
   JsonDocument json;
-  if (WiFi.status() != WL_CONNECTED ||
-      !getJson("https://data.weather.gov.hk/weatherAPI/opendata/weather.php"
-               "?dataType=warnsum&lang=tc", json)) return;
-  String rain = json["WRAIN"]["code"] | "";
-  if (rain == "WRAINB") { warningState = RAIN_BLACK; return; }
-  if (rain == "WRAINR") { warningState = RAIN_RED; return; }
-  if (rain == "WRAINA") { warningState = RAIN_AMBER; return; }
-  String tc = json["WTCSGNL"]["code"] | "";
-  if (tc == "TC10") warningState = TC10;
-  else if (tc == "TC9") warningState = TC9;
-  else if (tc.startsWith("TC8")) warningState = TC8;
-  else if (tc == "TC3") warningState = TC3;
-  else if (tc == "TC1") warningState = TC1;
+  if (startup) {
+    StartupForecastClient client;
+    client.setHandshakeTimeout(5);
+    if (!getJsonWithClient(url, json, client, 4000, 4000) || client.expired()) return false;
+  } else if (!getJson(url, json)) {
+    return false;
+  }
+  return cacheDailyForecast(json["weatherForecast"].as<JsonArrayConst>(), today);
+}
+
+bool parseWarningSummary(JsonObjectConst summary, WarningState &state) {
+  if (summary.isNull()) return false;
+  WarningState rain = NORMAL, typhoon = NORMAL;
+  for (JsonPairConst item : summary) {
+    const char *key = item.key().c_str();
+    JsonObjectConst entry = item.value().as<JsonObjectConst>();
+    const char *code = entry["code"].as<const char *>();
+    JsonVariantConst action = entry["actionCode"];
+    if (key[0] != 'W' || !code || !*code ||
+        (!action.isNull() && !action.is<const char *>())) return false;
+    const bool rainEntry = strcmp(key, "WRAIN") == 0;
+    const bool typhoonEntry = strcmp(key, "WTCSGNL") == 0;
+    const bool cancelled = strcmp(action | "", "CANCEL") == 0;
+    if ((rainEntry || typhoonEntry) && !action.isNull() && !cancelled &&
+        strcmp(action | "", "ISSUE") != 0) return false;
+
+    if (rainEntry) {
+      if (strcmp(code, "WRAINB") == 0) rain = RAIN_BLACK;
+      else if (strcmp(code, "WRAINR") == 0) rain = RAIN_RED;
+      else if (strcmp(code, "WRAINA") == 0) rain = RAIN_AMBER;
+      else return false;
+      if (cancelled) rain = NORMAL;
+    } else if (typhoonEntry) {
+      if (strcmp(code, "TC10") == 0) typhoon = TC10;
+      else if (strcmp(code, "TC9") == 0) typhoon = TC9;
+      else if (strcmp(code, "TC8NE") == 0 || strcmp(code, "TC8SE") == 0 ||
+               strcmp(code, "TC8NW") == 0 || strcmp(code, "TC8SW") == 0) typhoon = TC8;
+      else if (strcmp(code, "TC3") == 0) typhoon = TC3;
+      else if (strcmp(code, "TC1") == 0) typhoon = TC1;
+      else if (strcmp(code, "CANCEL") != 0) return false;
+      if (cancelled) typhoon = NORMAL;
+    }
+  }
+  state = rain != NORMAL ? rain : typhoon;
+  return true;
+}
+
+void fetchWarnings() {
+  JsonDocument json;
+  warningStale = WiFi.status() != WL_CONNECTED ||
+                 !getJson("https://data.weather.gov.hk/weatherAPI/opendata/weather.php"
+                          "?dataType=warnsum&lang=tc", json) ||
+                 !parseWarningSummary(json.as<JsonObjectConst>(), warningState);
 }
 
 void centered(const char *text, int x, int width, int y) {
@@ -439,6 +607,40 @@ void drawBoldStr(int x, int y, const char *text) {
   gfx->drawStr(x + 1, y, text);
 }
 
+void drawWeatherCondition(int cx, int cy, WeatherVisual visual, int scale) {
+  if (visual == WEATHER_CLEAR || visual == WEATHER_PARTLY) {
+    int sx = visual == WEATHER_CLEAR ? cx : cx - 10 * scale;
+    int sy = visual == WEATHER_CLEAR ? cy : cy - 9 * scale;
+    gfx->drawDisc(sx, sy, 12 * scale);
+    for (int a = 0; a < 360; a += 45) {
+      float r = a * PI / 180.0f;
+      gfx->drawLine(sx + cos(r) * 17 * scale, sy + sin(r) * 17 * scale,
+                    sx + cos(r) * 22 * scale, sy + sin(r) * 22 * scale);
+    }
+    if (visual == WEATHER_CLEAR) return;
+  }
+
+  gfx->setDrawColor(0);
+  gfx->drawDisc(cx + 7 * scale, cy + 8 * scale, 18 * scale);
+  gfx->drawDisc(cx - 9 * scale, cy + 12 * scale, 13 * scale);
+  gfx->setDrawColor(1);
+  for (int stroke = 0; stroke < scale; ++stroke) {
+    gfx->drawCircle(cx + 7 * scale, cy + 8 * scale, 18 * scale - stroke);
+    gfx->drawCircle(cx - 9 * scale, cy + 12 * scale, 13 * scale - stroke);
+  }
+  gfx->drawBox(cx - 22 * scale, cy + 24 * scale, 43 * scale, scale);
+
+  if (visual == WEATHER_RAIN) {
+    for (int x = -13; x <= 13; x += 13) {
+      gfx->drawLine(cx + x * scale, cy + 29 * scale, cx + (x - 4) * scale, cy + 36 * scale);
+    }
+  } else if (visual == WEATHER_THUNDER) {
+    gfx->drawLine(cx + 2 * scale, cy + 27 * scale, cx - 5 * scale, cy + 38 * scale);
+    gfx->drawLine(cx - 5 * scale, cy + 38 * scale, cx + 2 * scale, cy + 36 * scale);
+    gfx->drawLine(cx + 2 * scale, cy + 36 * scale, cx - 3 * scale, cy + 45 * scale);
+  }
+}
+
 void drawWeatherIcon(int cx, int cy) {
   if (warningState != NORMAL) {
     gfx->drawCircle(cx, cy, 27); gfx->drawCircle(cx, cy, 26);
@@ -450,33 +652,7 @@ void drawWeatherIcon(int cx, int cy) {
     centered(label, cx - 27, 54, cy + 5);
     return;
   }
-  if (weatherVisual == WEATHER_CLEAR || weatherVisual == WEATHER_PARTLY) {
-    int sx = weatherVisual == WEATHER_CLEAR ? cx : cx - 10;
-    int sy = weatherVisual == WEATHER_CLEAR ? cy : cy - 9;
-    gfx->drawDisc(sx, sy, 12);
-    for (int a = 0; a < 360; a += 45) {
-      float r = a * PI / 180.0f;
-      gfx->drawLine(sx + cos(r) * 17, sy + sin(r) * 17,
-                    sx + cos(r) * 22, sy + sin(r) * 22);
-    }
-    if (weatherVisual == WEATHER_CLEAR) return;
-  }
-
-  gfx->setDrawColor(0);
-  gfx->drawDisc(cx + 7, cy + 8, 18); gfx->drawDisc(cx - 9, cy + 12, 13);
-  gfx->setDrawColor(1);
-  gfx->drawCircle(cx + 7, cy + 8, 18); gfx->drawCircle(cx - 9, cy + 12, 13);
-  gfx->drawHLine(cx - 22, cy + 24, 43);
-
-  if (weatherVisual == WEATHER_RAIN) {
-    gfx->drawLine(cx - 13, cy + 29, cx - 17, cy + 36);
-    gfx->drawLine(cx, cy + 29, cx - 4, cy + 36);
-    gfx->drawLine(cx + 13, cy + 29, cx + 9, cy + 36);
-  } else if (weatherVisual == WEATHER_THUNDER) {
-    gfx->drawLine(cx + 2, cy + 27, cx - 5, cy + 38);
-    gfx->drawLine(cx - 5, cy + 38, cx + 2, cy + 36);
-    gfx->drawLine(cx + 2, cy + 36, cx - 3, cy + 45);
-  }
+  drawWeatherCondition(cx, cy, weatherVisual, 1);
 }
 
 void drawDashboard() {
@@ -549,12 +725,14 @@ void drawDashboard() {
   gfx->drawStr(unitX, 232, "%");
 
   gfx->setFont(u8g2_font_5x7_tf);
-  gfx->drawStr(307, 256, warningState == NORMAL ? weatherSource : "WARNING");
+  const bool staleWarning = warningStale || WiFi.status() != WL_CONNECTED;
+  gfx->drawStr(307, 256, warningState == NORMAL ? weatherSource :
+               staleWarning ? "STALE WARNING" : "WARNING");
   if (!strlen(WIFI_SSID)) { gfx->setFont(u8g2_font_5x7_tf); gfx->drawStr(240, 292, "EDIT config.h"); }
   gfx->sendBuffer();
 }
 
-void drawSleepScreen(uint16_t wakeMinute) {
+void drawSleepScreen(const tm &now) {
   gfx->clearBuffer();
   gfx->setDrawColor(1);
   gfx->drawFrame(0, 0, SCREEN_W, SCREEN_H);
@@ -566,33 +744,149 @@ void drawSleepScreen(uint16_t wakeMinute) {
   char text[24];
   gfx->setFont(u8g2_font_7x14B_tf);
   snprintf(text, sizeof(text), "%u%%", battery);
-  gfx->drawStr(365, 23, text);
+  gfx->drawStr(392 - gfx->getStrWidth(text), 23, text);
 
-  // Small crescent icon and a deliberately low-key status message.
-  gfx->drawDisc(157, 139, 13);
+  const DailyForecast *forecast = forecastForDate(forecastDateKey(now));
+  if (forecast) {
+    drawWeatherCondition(103, 119, forecast->visual, 2);
+
+    char low[5], high[5];
+    snprintf(low, sizeof(low), "%d", (int)forecast->minimum);
+    snprintf(high, sizeof(high), "%d", (int)forecast->maximum);
+    gfx->setFont(u8g2_font_logisoso38_tn);
+    const int lowWidth = gfx->getStrWidth(low), highWidth = gfx->getStrWidth(high);
+    constexpr int degreeWidth = 12, dashWidth = 24;
+    const int rangeWidth = lowWidth + highWidth + 2 * degreeWidth + dashWidth;
+    int x = 168 + (200 - rangeWidth) / 2;
+    gfx->drawStr(x, 148, low);
+    x += lowWidth;
+    // Draw the degree symbols and en dash so the numeric font needs no extra glyphs.
+    gfx->drawCircle(x + 4, 116, 3);
+    gfx->drawBox(x + degreeWidth + 3, 129, dashWidth - 6, 3);
+    x += degreeWidth + dashWidth;
+    gfx->drawStr(x, 148, high);
+    gfx->drawCircle(x + highWidth + 4, 116, 3);
+
+    snprintf(text, sizeof(text), "%02u/%02u",
+             (unsigned)(forecast->date % 100), (unsigned)((forecast->date / 100) % 100));
+    gfx->setFont(u8g2_font_helvB14_tf);
+    centered(text, 168, 200, 178);
+  }
+
+  const int sleepY = forecast ? 241 : 149;
+  gfx->drawDisc(175, sleepY, 11);
   gfx->setDrawColor(0);
-  gfx->drawDisc(164, 132, 13);
+  gfx->drawDisc(181, sleepY - 6, 11);
   gfx->setDrawColor(1);
   gfx->setFont(u8g2_font_helvB14_tf);
-  gfx->drawStr(181, 145, "Zzz");
+  gfx->drawStr(194, sleepY + 6, "Zzz");
+  gfx->sendBuffer();
+}
 
-  snprintf(text, sizeof(text), "%02u:%02u 恢復", wakeMinute / 60, wakeMinute % 60);
-  gfx->setFont(u8g2_font_unifont_t_chinese3);
-  centered(text, 100, 200, 174);
+void drawTestStage(const char *title, const char *detail) {
+  gfx->clearBuffer();
+  gfx->setDrawColor(1);
+  gfx->drawFrame(0, 0, SCREEN_W, SCREEN_H);
+  gfx->setFont(u8g2_font_helvB24_tf);
+  centered(title, 40, 360, 125);
+  gfx->setFont(u8g2_font_helvB14_tf);
+  centered(detail, 40, 360, 180);
   gfx->sendBuffer();
 }
 
 void enterScheduledStandby(const tm &now) {
   const uint16_t wakeMinute = nextWakeMinute(now);
-  Serial.printf("Standby at %02d:%02d:%02d; resume at %02u:%02u\n",
-                now.tm_hour, now.tm_min, now.tm_sec,
-                wakeMinute / 60, wakeMinute % 60);
+  const bool quickTest = ENABLE_LIGHT_SLEEP_QUICK_TEST &&
+                         !lightSleepQuickTestComplete;
+#if ENABLE_SCHEDULED_LIGHT_SLEEP
+  static uint32_t lastSleepReturn = 0;
+  static uint32_t retryDelay = 0;
+#endif
+  if (!standbyMode) {
+    Serial.printf("Standby at %02d:%02d:%02d; resume at %02u:%02u\n",
+                  now.tm_hour, now.tm_min, now.tm_sec,
+                  wakeMinute / 60, wakeMinute % 60);
+    drawSleepScreen(now);
+    putShtc3ToSleep();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    standbyMode = true;
+#if ENABLE_SCHEDULED_LIGHT_SLEEP
+    retryDelay = 0;
+#endif
+  }
 
-  drawSleepScreen(wakeMinute);
-  putShtc3ToSleep();
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-  standbyMode = true;
+#if ENABLE_SCHEDULED_LIGHT_SLEEP
+  if (retryDelay && millis() - lastSleepReturn < retryDelay) {
+    delay(1000);
+    return;
+  }
+  const uint32_t sleepSeconds = quickTest
+      ? (uint32_t)LIGHT_SLEEP_QUICK_TEST_SECONDS
+      : secondsUntilWake(now, wakeMinute);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  const esp_err_t timerResult =
+      esp_sleep_enable_timer_wakeup((uint64_t)sleepSeconds * 1000000ULL);
+  Serial.printf("Light Sleep timer: %lu seconds; setup=%s (%d)\n",
+                (unsigned long)sleepSeconds,
+                esp_err_to_name(timerResult), timerResult);
+  Serial.flush();
+
+  esp_err_t sleepResult = timerResult;
+  if (timerResult == ESP_OK) {
+    delay(100);
+    sleepResult = esp_light_sleep_start();
+  }
+
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  Serial.printf("Light Sleep returned: %s (%d); wake cause=%d\n",
+                esp_err_to_name(sleepResult), sleepResult, wakeCause);
+  Serial.flush();
+
+  tm resumedTime = {};
+  const bool timeValid = getLocalTime(&resumedTime, 100) ||
+                         recoverStandbyClock(resumedTime);
+  const bool timerWake = sleepResult == ESP_OK &&
+                         wakeCause == ESP_SLEEP_WAKEUP_TIMER;
+
+  if (quickTest) {
+    lightSleepQuickTestComplete = true;
+    standbyMode = false;
+    lastDrawnMinute = -1;
+    lastDataRefresh = 0;
+    lastWarningRefresh = 0;
+    currentWeatherAttempts = WEATHER_ATTEMPTS;
+
+    drawTestStage(timerWake ? "WAKE PASS" : "WAKE FAIL",
+                  "Stage 1: timer returned");
+    delay(8000);
+
+    const bool wifiPassed = connectWifi();
+    drawTestStage(wifiPassed ? "WIFI PASS" : "WIFI FAIL",
+                  "Stage 2: connection test");
+    delay(8000);
+
+    if (wifiPassed) syncClock();
+    if (getLocalTime(&resumedTime, 100)) applyRouteSchedule(resumedTime);
+    Serial.println("Quick test complete; drawing dashboard and staying awake");
+    refreshData();
+    return;
+  }
+
+  if (timeValid && isActiveWindow(resumedTime)) {
+    leaveScheduledStandby(resumedTime);
+    return;
+  }
+
+  // Keep polling the window offline during backoff so a failed timer cannot delay resume.
+  Serial.println(timerWake ? "Timer returned outside the active window" :
+                            "Light Sleep failed or woke unexpectedly");
+  lastSleepReturn = millis();
+  retryDelay = retryDelay == 0 ? 1000 : 30000;
+#else
+  Serial.println("Scheduled Light Sleep disabled; remaining awake");
+  leaveScheduledStandby(now);
+#endif
 }
 
 bool connectWifi() {
@@ -616,12 +910,22 @@ bool connectWifi() {
 }
 
 void leaveScheduledStandby(const tm &now) {
+#if ENABLE_STANDBY_CPU_SCALING
+  if (!setCpuFrequencyMhz(ACTIVE_CPU_MHZ)) {
+    Serial.printf("Cannot restore active CPU frequency to %d MHz\n",
+                  ACTIVE_CPU_MHZ);
+  }
+#endif
   standbyMode = false;
   lastDrawnMinute = -1;
   lastDataRefresh = 0;
-  lastWeatherRefresh = 0;
+  lastWarningRefresh = 0;
+  currentWeatherAttempts = WEATHER_ATTEMPTS;
   Serial.printf("Active window started at %02d:%02d:%02d\n",
                 now.tm_hour, now.tm_min, now.tm_sec);
+#if ENABLE_STANDBY_CPU_SCALING
+  Serial.printf("Active CPU frequency: %u MHz\n", getCpuFrequencyMhz());
+#endif
   connectWifi();
   syncClock();
   applyRouteSchedule(now);
@@ -638,17 +942,43 @@ void syncClock() {
   }
 }
 
-void refreshData() {
+bool canRefreshWeather(tm &now) {
+  return WiFi.status() == WL_CONNECTED && getLocalTime(&now, 10) &&
+         (!ENABLE_SCHEDULED_LIGHT_SLEEP || lightSleepQuickTestComplete || isActiveWindow(now));
+}
+
+void refreshData(bool deferForecast) {
   if (WiFi.status() == WL_CONNECTED) {
     for (RouteData &route : routes) fetchRoute(route);
-    if (lastWeatherRefresh == 0 || millis() - lastWeatherRefresh >= WEATHER_REFRESH_MS) {
-      if (!fetchOutdoorWeather()) {
+    tm now = {};
+    if (currentWeatherAttempts && canRefreshWeather(now)) {
+      --currentWeatherAttempts;
+      if (fetchOutdoorWeather()) {
+        currentWeatherAttempts = 0;
+      } else if (canRefreshWeather(now)) {
         Serial.println("HKO unavailable; trying Open-Meteo fallback");
-        if (!fetchOpenMeteoWeather()) weatherSource = "NO DATA";
+        if (fetchOpenMeteoWeather()) currentWeatherAttempts = 0;
+        else weatherSource = "NO DATA";
       }
-      fetchWarnings();
-      lastWeatherRefresh = millis();
     }
+    if ((lastWarningRefresh == 0 || millis() - lastWarningRefresh >= WARNING_REFRESH_MS) &&
+        canRefreshWeather(now)) {
+      fetchWarnings();
+      lastWarningRefresh = millis();
+    }
+    if (!deferForecast && canRefreshWeather(now)) {
+      const uint32_t date = forecastDateKey(now);
+      if (date != forecastRequestDate) {
+        forecastRequestDate = date;
+        forecastAttempts = WEATHER_ATTEMPTS;
+      }
+      if (forecastAttempts) {
+        --forecastAttempts;
+        if (fetchDailyForecast(now, false)) forecastAttempts = 0;
+      }
+    }
+  } else {
+    warningStale = true;
   }
   lastDataRefresh = millis(); drawDashboard();
 }
@@ -666,65 +996,73 @@ void setup() {
   putShtc3ToSleep();
   display.begin(U8G2_R1); gfx = display.getU8g2();
 
-  // Seed the ESP32 clock from the board RTC before deciding whether this is
-  // an active window. Standby deliberately avoids deep sleep because this
-  // board did not reliably return from timer wake-up in hardware testing.
+  // Seed the ESP32 clock from the board RTC before checking active windows.
   tm rtcTime = {};
   if (readRtc(rtcTime)) {
     time_t utc = hongKongTimeToUtc(rtcTime);
     timeval tv = {utc, 0};
     settimeofday(&tv, nullptr);
-    if (!isActiveWindow(rtcTime)) {
-      enterScheduledStandby(rtcTime);
-      return;
-    }
   }
 
   connectWifi();
   syncClock();
   tm initialTime = {};
-  if (getLocalTime(&initialTime, 100)) {
-    if (!isActiveWindow(initialTime)) {
+  bool timeValid = getLocalTime(&initialTime, 100);
+  bool startupForecastAttempted = false;
+  if (ENABLE_SCHEDULED_LIGHT_SLEEP && !ENABLE_LIGHT_SLEEP_QUICK_TEST &&
+      esp_reset_reason() == ESP_RST_POWERON && WiFi.status() == WL_CONNECTED && timeValid &&
+      !isActiveWindow(initialTime) && !forecastForDate(forecastDateKey(initialTime))) {
+    startupForecastAttempted = true;
+    const uint32_t date = forecastDateKey(initialTime);
+    if (fetchDailyForecast(initialTime, true)) {
+      forecastRequestDate = date;
+      forecastAttempts = 0;
+    }
+    timeValid = getLocalTime(&initialTime, 100);
+  }
+  if (timeValid) {
+    applyRouteSchedule(initialTime);
+    if (ENABLE_LIGHT_SLEEP_QUICK_TEST || !isActiveWindow(initialTime)) {
+      if (ENABLE_LIGHT_SLEEP_QUICK_TEST) {
+        drawTestStage("REMOVE USB",
+                      "35E battery test starts in 20 sec");
+        Serial.println("Remove USB now; 35E battery test starts in 20 seconds");
+        Serial.flush();
+        delay((uint32_t)LIGHT_SLEEP_TEST_UNPLUG_DELAY_SECONDS * 1000UL);
+      }
       enterScheduledStandby(initialTime);
       return;
     }
-    applyRouteSchedule(initialTime);
   } else {
-    Serial.println("Clock unavailable; staying awake to avoid an incorrect sleep schedule");
+    Serial.println("Clock unavailable; staying awake");
   }
-  refreshData();
+  refreshData(startupForecastAttempted);
 }
 
 void loop() {
   tm now = {};
 
-  // Stable standby: keep the normal CPU clock, but leave Wi-Fi and API traffic
-  // off. Use the already-synchronised ESP32 clock to resume on schedule.
-  if (standbyMode) {
-    if (!getLocalTime(&now, 10)) {
-      delay(1000);
-      return;
-    }
-    if (isActiveWindow(now)) leaveScheduledStandby(now);
+  if (!getLocalTime(&now, 10) && !(standbyMode && recoverStandbyClock(now))) {
     delay(1000);
     return;
   }
 
-  if (!getLocalTime(&now, 10)) {
-    delay(1000);
+#if ENABLE_SCHEDULED_LIGHT_SLEEP
+  if (!lightSleepQuickTestComplete && !isActiveWindow(now)) {
+    enterScheduledStandby(now);
     return;
   }
+  if (standbyMode) {
+    leaveScheduledStandby(now);
+    return;
+  }
+#endif
 
   if (now.tm_min != lastDrawnMinute) {
     lastDrawnMinute = now.tm_min;
-    if (!isActiveWindow(now)) {
-      enterScheduledStandby(now);
-      return;
-    }
     if (applyRouteSchedule(now)) refreshData();
     else drawDashboard();
   }
   if (millis() - lastDataRefresh >= DATA_REFRESH_MS) refreshData();
   delay(250);
 }
-

@@ -2,7 +2,7 @@
 
 為 **Waveshare ESP32-S3-RLCD-4.2** 製作的香港巴士 ETA 顯示屏。
 
-目前穩定版本：**v1.5**
+目前版本：**v1.6**（見 [更新紀錄](CHANGELOG.md)）
 
 ## 硬件
 
@@ -17,12 +17,13 @@
 - 三條可自訂巴士路線，每條顯示兩班 ETA
 - 可在 `config.h` 設定最多四個每日路線切換時段
 - 可在 `config.h` 設定最多六個每日運作時段
-- 運作時段以外顯示休息提示、關閉 Wi-Fi 並停止 API 更新
+- 運作時段以外關閉 Wi-Fi 並進入定時 Light Sleep；提早喚醒會保持離線並重新等待
+- 休息畫面顯示月亮、Zzz、電量，以及有資料時的日期、每日最低／最高溫度及天氣圖示
 - 直接驅動 ST7305 RLCD，不需要 Chrome 或另一部電腦
 - 400×300 原生黑白 UI
 - 香港天文台即時室外溫度、相對濕度及天氣圖示
 - PCF85063 RTC；有網絡時以 NTP 校時
-- 黃／紅／黑雨及 1／3／8／9／10 號風球只更換天氣圖示
+- 雨暴及熱帶氣旋警告只顯示在運作畫面；更新失敗時保留上次警告並標示 `STALE WARNING`
 - 18650 電量顯示
 - 板載 SHTC3 保持 sleep，不再週期性讀取室內溫濕度
 - 原本的 HTML/CSS 設計稿保留在 `hkbus_eta/data`
@@ -43,10 +44,8 @@ ST7305 port 已放在 sketch 內，來源為 Waveshare 官方 Arduino U8g2 examp
 ### Board 設定
 
 - Board：`ESP32S3 Dev Module`
-- Flash Size：`16MB`
-- PSRAM：`OPI PSRAM`
-- USB CDC On Boot：`Enabled`
-- Upload Mode：`UART0 / Hardware CDC`
+- 使用與板卡及現有韌體相符的 Flash、PSRAM 和 USB 設定
+- v1.6 驗證使用的應用程式分區上限為 **1,310,720 bytes**
 
 實物到手後，以 Waveshare `Tools-Configuration.png` 再核對 Arduino IDE 選項。
 
@@ -67,7 +66,7 @@ ST7305 port 已放在 sketch 內，來源為 Waveshare 官方 Arduino U8g2 examp
 #define HKO_TEMPERATURE_STATION "打鼓嶺"
 ```
 
-如需調整正常運作時間，可在 `config.h` 覆寫：
+如需啟用定時 Light Sleep，在 `config.h` 將 `ENABLE_SCHEDULED_LIGHT_SLEEP` 設為 `1`，並保留 `ENABLE_LIGHT_SLEEP_QUICK_TEST` 及 `ENABLE_STANDBY_CPU_SCALING` 為 `0`。公開模板預設不啟用 Light Sleep。以下為運作時段設定範例：
 
 ```cpp
 #define ACTIVE_WINDOW_1_START_HOUR 2
@@ -80,7 +79,7 @@ ST7305 port 已放在 sketch 內，來源為 Waveshare 官方 Arduino U8g2 examp
 #define ACTIVE_WINDOW_2_END_MINUTE 0
 ```
 
-在正常運作時段以外上載韌體後，裝置會立即顯示「休息中」並睡到下一個時段；這是正常行為，不是死機。首次測試宜在 02:30–04:00 或 06:00–09:00 內上載，或在下一個開始時間前數分鐘上載並以 Serial Monitor 確認自動喚醒。
+休息前只繪製一次畫面，跨午夜也不會更新。休息時段完全斷電後重新開機，如果時間有效、Wi-Fi 已連接而且沒有當日預報，裝置會額外嘗試取得一次預報再休眠。
 
 ## 編譯
 
@@ -98,8 +97,10 @@ hkbus_eta/hkbus_eta.ino
 - 香港天文台即時天氣及警告：`https://data.weather.gov.hk`
 - 室外溫度：天文台 `rhrread` 指定測站
 - 室外相對濕度：天文台 `rhrread` 提供的「香港天文台」數值
-- 天氣資料每 30 分鐘更新
-- 板載 SHTC3：只作機內感測／Serial 除錯，不顯示成室外天氣
+- 即時天氣：每個運作時段首次連線後更新，有限次重試，Open-Meteo 作後備
+- 每日預報：天文台 `fnd`，按香港日期更新並暫存在 RAM
+- 警告摘要：每個運作時段開始時及運作期間每 30 分鐘更新
+- 板載 SHTC3 保持休眠
 - 時鐘：NTP + 板載 PCF85063
 
 ## 上游硬件資料
@@ -113,4 +114,3 @@ ST7305 port 及 ADC 實作源自 Waveshare Apache-2.0 example；原始授權見
 ## License
 
 本專案原創部分採用 [MIT](LICENSE)。
-

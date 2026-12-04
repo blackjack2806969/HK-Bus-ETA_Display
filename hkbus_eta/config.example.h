@@ -1,5 +1,14 @@
 #pragma once
 
+// Experimental CPU scaling. Keep disabled unless testing power consumption.
+#define ENABLE_STANDBY_CPU_SCALING 0
+#define ENABLE_SCHEDULED_LIGHT_SLEEP 0
+#define ENABLE_LIGHT_SLEEP_QUICK_TEST 0
+#define LIGHT_SLEEP_QUICK_TEST_SECONDS 30
+#define LIGHT_SLEEP_TEST_UNPLUG_DELAY_SECONDS 20
+#define ACTIVE_CPU_MHZ 240
+#define STANDBY_CPU_MHZ 80
+
 // Copy this file to config.h, then enter your own settings.
 // config.h is ignored by Git and must never be uploaded.
 #define WIFI_SSID ""
@@ -74,4 +83,3 @@
 #define SLOT_4_STOP_ID_2 ""
 #define SLOT_4_ROUTE_3 ""
 #define SLOT_4_STOP_ID_3 ""
-
