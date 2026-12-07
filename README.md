@@ -1,8 +1,8 @@
-# blackjack280-hkbus-eta
+# HK-Bus-ETA_Display
 
 為 **Waveshare ESP32-S3-RLCD-4.2** 製作的香港巴士 ETA 顯示屏。
 
-目前版本：**v1.7**（見 [更新紀錄](CHANGELOG.md)；可回退至 [v1.6 原始碼](https://github.com/blackjack2806969/blackjack280-hkbus-eta/tree/22a91ee969192c338e49eef507e41821709a216e)）
+目前版本：**[v1.7](https://github.com/blackjack2806969/HK-Bus-ETA_Display/releases/tag/v1.7)**（見 [更新紀錄](CHANGELOG.md)；可回退至 [v1.6 原始碼](https://github.com/blackjack2806969/HK-Bus-ETA_Display/tree/22a91ee969192c338e49eef507e41821709a216e)）
 
 ## 畫面預覽
 
