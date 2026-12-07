@@ -10,8 +10,12 @@
 #include <esp_system.h>
 #include <sys/time.h>
 
-#include "ST7305_U8g2.h"
+#include <SPI.h>
+#include <U8g2lib.h>
 #include "adc_bsp.h"
+
+#define DEBUG_FORCE_ACTIVE 0
+#define ENABLE_RLCD_LOW_POWER_MODE 1
 
 #if __has_include("config.h")
 #include "config.h"
@@ -145,8 +149,8 @@ constexpr ActiveWindow activeWindows[6] = {
    (uint16_t)(ACTIVE_WINDOW_6_END_HOUR * 60 + ACTIVE_WINDOW_6_END_MINUTE)}
 };
 
-ST7305_U8g2 display(11, 12, 5, 40, 41);
-U8G2 *gfx = nullptr;
+U8G2_ST7305_300X400_F_4W_HW_SPI display(U8G2_R1, DISPLAY_CS_PIN, DISPLAY_DC_PIN, DISPLAY_RST_PIN);
+U8G2 *gfx = &display;
 
 struct RouteData {
   const char *route;
@@ -196,7 +200,7 @@ bool warningStale = false;
 uint32_t lastDataRefresh = 0;
 uint32_t lastWarningRefresh = 0;
 uint8_t currentWeatherAttempts = WEATHER_ATTEMPTS;
-DailyForecast dailyForecast[2];  // Today and tomorrow, keyed by Hong Kong date.
+DailyForecast dailyForecast[2];  // Earliest two usable dates, ordered by Hong Kong date.
 uint32_t forecastRequestDate = 0;
 uint8_t forecastAttempts = 0;
 int lastDrawnMinute = -1;
@@ -487,65 +491,93 @@ uint32_t forecastDateKey(const tm &date) {
   return (date.tm_year + 1900) * 10000U + (date.tm_mon + 1) * 100U + date.tm_mday;
 }
 
-const DailyForecast *forecastForDate(uint32_t date) {
+const DailyForecast *standbyForecast(uint32_t date) {
   for (const DailyForecast &forecast : dailyForecast) {
-    if (forecast.date == date) return &forecast;
+    if (forecast.date && forecast.date >= date) return &forecast;
   }
   return nullptr;
 }
 
 bool cacheDailyForecast(JsonArrayConst rows, const tm &today) {
-  tm tomorrow = today;
-  ++tomorrow.tm_mday;
-  if (mktime(&tomorrow) == (time_t)-1) return false;
-
-  const uint32_t dates[] = {forecastDateKey(today), forecastDateKey(tomorrow)};
-  char dateText[2][9];
-  if (!strftime(dateText[0], sizeof(dateText[0]), "%Y%m%d", &today) ||
-      !strftime(dateText[1], sizeof(dateText[1]), "%Y%m%d", &tomorrow)) return false;
-
+  const uint32_t todayKey = forecastDateKey(today);
   DailyForecast next[2];
-  for (int i = 0; i < 2; ++i) {
-    if (const DailyForecast *cached = forecastForDate(dates[i])) next[i] = *cached;
-  }
+  // Keep the two earliest distinct dates, with new data replacing the same date.
+  const auto keep = [&](const DailyForecast &entry) {
+    if (entry.date < todayKey) return;
+    if (entry.date == next[0].date) next[0] = entry;
+    else if (!next[0].date || entry.date < next[0].date) {
+      next[1] = next[0];
+      next[0] = entry;
+    } else if (!next[1].date || entry.date <= next[1].date) next[1] = entry;
+  };
+  for (const DailyForecast &cached : dailyForecast) keep(cached);
 
   bool received = false;
   for (JsonObjectConst row : rows) {
     const char *date = row["forecastDate"] | "";
-    const int i = strcmp(date, dateText[0]) == 0 ? 0 :
-                  strcmp(date, dateText[1]) == 0 ? 1 : -1;
-    if (i < 0) continue;
+    if (strlen(date) != 8 || strspn(date, "0123456789") != 8) continue;
+    const uint32_t key = strtoul(date, nullptr, 10);
+    if (key < todayKey) continue;
+    tm parsed = {};
+    parsed.tm_year = (int)(key / 10000) - 1900;
+    parsed.tm_mon = (int)(key / 100 % 100) - 1;
+    parsed.tm_mday = key % 100;
+    parsed.tm_hour = 12;
+    parsed.tm_isdst = -1;
+    if (mktime(&parsed) == (time_t)-1 || forecastDateKey(parsed) != key) continue;
     const JsonVariantConst low = row["forecastMintemp"]["value"];
     const JsonVariantConst high = row["forecastMaxtemp"]["value"];
     const JsonVariantConst icon = row["ForecastIcon"];
-    if (!low.is<float>() || !high.is<float>() || !icon.is<int>()) continue;
+    if (!low.is<float>() || !high.is<float>() || !icon.is<int>()) {
+      if (DEBUG_FORCE_ACTIVE) Serial.printf("[forecast] %s rejected: missing or mistyped temperature/icon\n", date);
+      continue;
+    }
 
     const float minimum = low.as<float>(), maximum = high.as<float>();
     const WeatherVisual visual = hkoWeatherVisual(icon.as<int>());
     if (!isfinite(minimum) || !isfinite(maximum) ||
         minimum < -99 || maximum > 99 || minimum > maximum ||
-        visual == WEATHER_UNKNOWN) continue;
+        visual == WEATHER_UNKNOWN) {
+      if (DEBUG_FORCE_ACTIVE) Serial.printf("[forecast] %s rejected: invalid range or unsupported icon (%d)\n",
+                                           date, icon.as<int>());
+      continue;
+    }
 
-    next[i] = {dates[i], (int8_t)lroundf(minimum), (int8_t)lroundf(maximum), visual};
+    keep({key, (int8_t)lroundf(minimum), (int8_t)lroundf(maximum), visual});
     received = true;
   }
   if (!received) return false;
   dailyForecast[0] = next[0];
   dailyForecast[1] = next[1];
-  return dailyForecast[0].date == dates[0];
+  return true;
 }
 
 bool fetchDailyForecast(const tm &today, bool startup) {
   const char *url = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=fnd&lang=tc";
+  if (DEBUG_FORCE_ACTIVE) Serial.printf("[forecast] Request for HK date %lu\n", (unsigned long)forecastDateKey(today));
   JsonDocument json;
   if (startup) {
     StartupForecastClient client;
     client.setHandshakeTimeout(5);
     if (!getJsonWithClient(url, json, client, 4000, 4000) || client.expired()) return false;
   } else if (!getJson(url, json)) {
+    if (DEBUG_FORCE_ACTIVE) Serial.printf("[forecast] Request/JSON failed; cached dates=%lu,%lu; standby lookup=%s\n",
+                                         (unsigned long)dailyForecast[0].date, (unsigned long)dailyForecast[1].date,
+                                         standbyForecast(forecastDateKey(today)) ? "usable cache" : "no current/future cache");
     return false;
   }
-  return cacheDailyForecast(json["weatherForecast"].as<JsonArrayConst>(), today);
+  const JsonArrayConst rows = json["weatherForecast"].as<JsonArrayConst>();
+  const bool ready = cacheDailyForecast(rows, today);
+  if (DEBUG_FORCE_ACTIVE) {
+    const auto *selected = standbyForecast(forecastDateKey(today));
+    Serial.printf("[forecast] JSON OK; rows=%u; first=%s; cache=%lu,%lu; accepted=%d\n",
+                  (unsigned)rows.size(), json["weatherForecast"][0]["forecastDate"] | "(none)",
+                  (unsigned long)dailyForecast[0].date, (unsigned long)dailyForecast[1].date,
+                  (int)ready);
+    if (selected) Serial.printf("[forecast] Standby date: %lu\n", (unsigned long)selected->date);
+    else Serial.println("[forecast] Standby unavailable: no valid current or future forecast cached");
+  }
+  return ready;
 }
 
 bool parseWarningSummary(JsonObjectConst summary, WarningState &state) {
@@ -746,7 +778,7 @@ void drawSleepScreen(const tm &now) {
   snprintf(text, sizeof(text), "%u%%", battery);
   gfx->drawStr(392 - gfx->getStrWidth(text), 23, text);
 
-  const DailyForecast *forecast = forecastForDate(forecastDateKey(now));
+  const DailyForecast *forecast = standbyForecast(forecastDateKey(now));
   if (forecast) {
     drawWeatherCondition(103, 119, forecast->visual, 2);
 
@@ -807,6 +839,12 @@ void enterScheduledStandby(const tm &now) {
                   now.tm_hour, now.tm_min, now.tm_sec,
                   wakeMinute / 60, wakeMinute % 60);
     drawSleepScreen(now);
+#if ENABLE_RLCD_LOW_POWER_MODE && ENABLE_SCHEDULED_LIGHT_SLEEP && !DEBUG_FORCE_ACTIVE
+    if (!quickTest) {
+      display.sendF("c", 0x39);
+      delay(100);
+    }
+#endif
     putShtc3ToSleep();
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
@@ -896,20 +934,33 @@ bool connectWifi() {
   }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);
-  Serial.printf("Connecting to Wi-Fi: %s\n", WIFI_SSID);
+  if (DEBUG_FORCE_ACTIVE) Serial.println("Connecting to Wi-Fi");
+  else Serial.printf("Connecting to Wi-Fi: %s\n", WIFI_SSID);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   uint32_t started = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) delay(250);
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("Wi-Fi connected. IP=%s RSSI=%d dBm\n",
-                  WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    if (DEBUG_FORCE_ACTIVE) Serial.printf("Wi-Fi connected. RSSI=%d dBm\n", WiFi.RSSI());
+    else Serial.printf("Wi-Fi connected. IP=%s RSSI=%d dBm\n",
+                       WiFi.localIP().toString().c_str(), WiFi.RSSI());
     return true;
   }
   Serial.printf("Wi-Fi failed. status=%d\n", WiFi.status());
   return false;
 }
 
-void leaveScheduledStandby(const tm &now) {
+void leaveScheduledStandby(const tm &wakeTime) {
+  tm now = wakeTime;
+#if ENABLE_RLCD_LOW_POWER_MODE && ENABLE_SCHEDULED_LIGHT_SLEEP && !DEBUG_FORCE_ACTIVE
+  display.sendF("c", 0x38);
+  delay(300);
+  if (!getLocalTime(&now, 10) || !isActiveWindow(now)) {
+    // The window closed during settling; keep the original frame and stay offline.
+    display.sendF("c", 0x39);
+    delay(100);
+    return;
+  }
+#endif
 #if ENABLE_STANDBY_CPU_SCALING
   if (!setCpuFrequencyMhz(ACTIVE_CPU_MHZ)) {
     Serial.printf("Cannot restore active CPU frequency to %d MHz\n",
@@ -944,7 +995,7 @@ void syncClock() {
 
 bool canRefreshWeather(tm &now) {
   return WiFi.status() == WL_CONNECTED && getLocalTime(&now, 10) &&
-         (!ENABLE_SCHEDULED_LIGHT_SLEEP || lightSleepQuickTestComplete || isActiveWindow(now));
+         (DEBUG_FORCE_ACTIVE || !ENABLE_SCHEDULED_LIGHT_SLEEP || lightSleepQuickTestComplete || isActiveWindow(now));
 }
 
 void refreshData(bool deferForecast) {
@@ -992,13 +1043,19 @@ void setup() {
   gpio_hold_dis(DISPLAY_CS_PIN);
   gpio_hold_dis(DISPLAY_RST_PIN);
   Serial.begin(115200);
+  if (DEBUG_FORCE_ACTIVE) Serial.printf("[debug] Forced active; reset=%d (power-on=%d)\n",
+                                       (int)esp_reset_reason(), (int)(esp_reset_reason() == ESP_RST_POWERON));
   Wire.begin(14, 13); Adc_PortInit();
   putShtc3ToSleep();
-  display.begin(U8G2_R1); gfx = display.getU8g2();
+  SPI.begin(DISPLAY_SCK_PIN, -1, DISPLAY_MOSI_PIN, DISPLAY_CS_PIN);
+  display.begin();
+  display.setBusClock(24000000);
 
   // Seed the ESP32 clock from the board RTC before checking active windows.
   tm rtcTime = {};
-  if (readRtc(rtcTime)) {
+  const bool rtcValid = readRtc(rtcTime);
+  if (DEBUG_FORCE_ACTIVE) Serial.printf("[debug] RTC valid=%d\n", (int)rtcValid);
+  if (rtcValid) {
     time_t utc = hongKongTimeToUtc(rtcTime);
     timeval tv = {utc, 0};
     settimeofday(&tv, nullptr);
@@ -1008,10 +1065,17 @@ void setup() {
   syncClock();
   tm initialTime = {};
   bool timeValid = getLocalTime(&initialTime, 100);
+  if (DEBUG_FORCE_ACTIVE) {
+    Serial.printf("[debug] HK time valid=%d; HK date=%lu; scheduled active=%d; Wi-Fi status=%d\n",
+                  (int)timeValid, timeValid ? (unsigned long)forecastDateKey(initialTime) : 0UL,
+                  (int)(timeValid && isActiveWindow(initialTime)), (int)WiFi.status());
+    if (WiFi.status() != WL_CONNECTED || !timeValid)
+      Serial.println("[forecast] Not fetched at boot: Wi-Fi or HK clock unavailable");
+  }
   bool startupForecastAttempted = false;
-  if (ENABLE_SCHEDULED_LIGHT_SLEEP && !ENABLE_LIGHT_SLEEP_QUICK_TEST &&
+  if (!DEBUG_FORCE_ACTIVE && ENABLE_SCHEDULED_LIGHT_SLEEP && !ENABLE_LIGHT_SLEEP_QUICK_TEST &&
       esp_reset_reason() == ESP_RST_POWERON && WiFi.status() == WL_CONNECTED && timeValid &&
-      !isActiveWindow(initialTime) && !forecastForDate(forecastDateKey(initialTime))) {
+      !isActiveWindow(initialTime) && !standbyForecast(forecastDateKey(initialTime))) {
     startupForecastAttempted = true;
     const uint32_t date = forecastDateKey(initialTime);
     if (fetchDailyForecast(initialTime, true)) {
@@ -1022,7 +1086,7 @@ void setup() {
   }
   if (timeValid) {
     applyRouteSchedule(initialTime);
-    if (ENABLE_LIGHT_SLEEP_QUICK_TEST || !isActiveWindow(initialTime)) {
+    if (!DEBUG_FORCE_ACTIVE && (ENABLE_LIGHT_SLEEP_QUICK_TEST || !isActiveWindow(initialTime))) {
       if (ENABLE_LIGHT_SLEEP_QUICK_TEST) {
         drawTestStage("REMOVE USB",
                       "35E battery test starts in 20 sec");
@@ -1047,7 +1111,7 @@ void loop() {
     return;
   }
 
-#if ENABLE_SCHEDULED_LIGHT_SLEEP
+#if ENABLE_SCHEDULED_LIGHT_SLEEP && !DEBUG_FORCE_ACTIVE
   if (!lightSleepQuickTestComplete && !isActiveWindow(now)) {
     enterScheduledStandby(now);
     return;

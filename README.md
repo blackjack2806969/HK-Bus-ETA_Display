@@ -2,7 +2,7 @@
 
 為 **Waveshare ESP32-S3-RLCD-4.2** 製作的香港巴士 ETA 顯示屏。
 
-目前版本：**v1.6**（見 [更新紀錄](CHANGELOG.md)）
+目前版本：**v1.7**（見 [更新紀錄](CHANGELOG.md)；可回退至 [v1.6 原始碼](https://github.com/blackjack2806969/blackjack280-hkbus-eta/tree/22a91ee969192c338e49eef507e41821709a216e)）
 
 ## 畫面預覽
 
@@ -10,7 +10,7 @@
 | --- | --- |
 | ![Active Dashboard](docs/images/active-dashboard.png) | ![Standby Weather Screen](docs/images/standby-weather.png) |
 
-以上為韌體以範例資料繪製的 400×300 原生畫面，並非 RLCD 實機照片。
+以上為 v1.6 韌體以範例資料繪製、與 v1.7 版面相同的 400×300 原生畫面，並非 RLCD 實機照片。
 
 ## 硬件
 
@@ -45,15 +45,13 @@
 在 Arduino Library Manager 安裝：
 
 - `ArduinoJson` 7.x
-- `U8g2`
-
-ST7305 port 已放在 sketch 內，來源為 Waveshare 官方 Arduino U8g2 example。
+- `U8g2` **2.36.19**（已測試），使用內建 ST7305 300×400 硬件 SPI 驅動
 
 ### Board 設定
 
 - Board：`ESP32S3 Dev Module`
 - 使用與板卡及現有韌體相符的 Flash、PSRAM 和 USB 設定
-- v1.6 驗證使用的應用程式分區上限為 **1,310,720 bytes**
+- 現有應用程式分區上限為 **1,310,720 bytes**
 
 實物到手後，以 Waveshare `Tools-Configuration.png` 再核對 Arduino IDE 選項。
 
@@ -87,7 +85,9 @@ ST7305 port 已放在 sketch 內，來源為 Waveshare 官方 Arduino U8g2 examp
 #define ACTIVE_WINDOW_2_END_MINUTE 0
 ```
 
-休息前只繪製一次畫面，跨午夜也不會更新。休息時段完全斷電後重新開機，如果時間有效、Wi-Fi 已連接而且沒有當日預報，裝置會額外嘗試取得一次預報再休眠。
+定時 Light Sleep 啟用後，運作期間使用 HPM（標稱 32 Hz），休息期間使用 LPM（標稱 1 Hz）。可在 `hkbus_eta.ino` 將 `ENABLE_RLCD_LOW_POWER_MODE` 設為 `0`，保留定時 Light Sleep 並全程使用 HPM。實際續航改善仍待量度。
+
+休息前只繪製一次畫面，跨午夜也不會更新。優先顯示今日有效預報，否則使用最早的有效未來預報及其實際日期。休息時段完全斷電後重新開機，如果時間有效、Wi-Fi 已連接而且沒有可用預報，裝置會額外嘗試取得一次預報再休眠。
 
 ## 編譯
 
@@ -116,7 +116,7 @@ hkbus_eta/hkbus_eta.ino
 - [Waveshare 官方產品文件](https://docs.waveshare.com/ESP32-S3-RLCD-4.2)
 - [Waveshare 官方 Arduino examples](https://github.com/waveshareteam/ESP32-S3-RLCD-4.2)
 
-ST7305 port 及 ADC 實作源自 Waveshare Apache-2.0 example；原始授權見
+ADC 實作源自 Waveshare Apache-2.0 example；原始授權見
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## License
